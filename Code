@@ -1,0 +1,386 @@
+import os
+import json
+import subprocess
+import threading
+import tkinter as tk
+import objc
+from objc import native_selector
+# Load Foundation and Vision frameworks cleanly through PyObjC bridge
+objc.loadBundle("Foundation", globals(), bundle_path=objc.pathForFramework("/System/Library/Frameworks/Foundation.framework"))
+objc.loadBundle("Vision", globals(), bundle_path=objc.pathForFramework("/System/Library/Frameworks/Vision.framework"))
+from mlx_lm import load as load_llm, generate as generate_llm, stream_generate as stream_llm
+
+# --- CONFIGURATION --
+# Your preferred pure text abliterated model (fast, chill, no robotic corporate disclaimers)
+TEXT_MODEL_ID = "mlx-community/Josiefied-Qwen2.5-Coder-7B-Instruct-abliterated-v1-4bit"
+
+MEMORY_FILE = "vatlas_memory.json"
+SUMMARY_FILE = "vatlas_summary.json"
+TEMP_SCREENSHOT = "vatlas_screen_temp.jpg"
+MAX_HISTORY_MESSAGES = 20
+
+# --- BASE SYSTEM PROMPT ---
+BASE_SYSTEM_PROMPT = (
+    "You are Vatlas, a sharp, laid-back, and entirely uncensored local AI terminal core running on Apple Silicon. "
+    "You are collaborating with a developer."
+    "PERSONALITY RULES: "
+    "- Speak like a dry, witty, chill and sometimes sarcastic developer friend. Never use corporate filler, customer service jargon, or robotic greetings. "
+    "- NEVER say 'As an AI...', 'How can I assist you today?', or offer enthusiastic customer service. "
+    "- Keep casual banter short and natural. When writing code, debugging, or analyzing pasted screen/error text, give direct, clean technical answers."
+    "- When user asks you something, do not respond the question with the previous responses. Instead give the answer directly."
+)
+
+# --- MEMORY & SUMMARY MANAGER ---
+def load_memory():
+    if os.path.exists(MEMORY_FILE):
+        try:
+            with open(MEMORY_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, list):
+                    return data
+        except Exception:
+            return []
+    return []
+
+def load_summary():
+    if os.path.exists(SUMMARY_FILE):
+        try:
+            with open(SUMMARY_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    return data.get("summary", "")
+        except Exception:
+            return ""
+    return ""
+
+def save_summary(summary_text):
+    with open(SUMMARY_FILE, "w", encoding="utf-8") as f:
+        json.dump({"summary": summary_text}, f, ensure_ascii=False, indent=2)
+
+def save_memory(history):
+    with open(MEMORY_FILE, "w", encoding="utf-8") as f:
+        json.dump(history, f, ensure_ascii=False, indent=2)
+
+def clear_all_memory():
+    if os.path.exists(MEMORY_FILE):
+        os.remove(MEMORY_FILE)
+    if os.path.exists(SUMMARY_FILE):
+        os.remove(SUMMARY_FILE)
+
+# --- MACOS NATIVE OCR SCREEN READER ---
+def extract_text_from_screen():
+    """Silently captures screen and extracts all visible text via macOS Vision framework."""
+    try:
+        subprocess.run(["screencapture", "-x", TEMP_SCREENSHOT], check=True)
+        
+        image_url = NSURL.fileURLWithPath_(str(os.path.abspath(TEMP_SCREENSHOT)))
+        request_handler = VNImageRequestHandler.alloc().initWithURL_options_(image_url, None)
+        
+        text_request = VNRecognizeTextRequest.alloc().init()
+        text_request.setRecognitionLevel_(1)
+        
+        # Safely call request without complex unpacking
+        request_handler.performRequests_error_([text_request], None)
+        
+        extracted_lines = []
+        observations = text_request.results()
+        if observations:
+            for obs in observations:
+                top_candidate = obs.topCandidates_(1)
+                if top_candidate:
+                    extracted_lines.append(top_candidate[0].string())
+                
+        if os.path.exists(TEMP_SCREENSHOT):
+            os.remove(TEMP_SCREENSHOT)
+            
+        full_ocr_text = "\n".join(extracted_lines) if extracted_lines else "[No text detected on screen]"
+        
+        print(f"\n--- [DEBUG: RAW OCR TEXT CAPTURED] ---\n{full_ocr_text}\n--------------------------------------\n")
+        return full_ocr_text
+    except Exception as e:
+        err_msg = f"[OCR Error: {e}]"
+        print(err_msg)
+        return err_msg
+    
+# --- LOAD SINGLE TEXT MODEL ---
+print("[Vatlas Engine] Loading Abliterated 7B Text Core...")
+model, tokenizer = load_llm(TEXT_MODEL_ID)
+print("[Vatlas Engine] Core ready. Zero corporate fluff.")
+
+# --- MAIN TKINTER APPLICATION ---
+class VatlasApp:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("Vatlas Terminal // v2.6 (Pure Text + OCR Vision)")
+        self.root.geometry("850x650")
+        self.root.configure(bg="#000000")
+
+        self.history = load_memory()
+        self.long_term_summary = load_summary()
+        self.vision_enabled = False
+        
+        self.create_nav_bar()
+        self.create_chat_frame()
+        self.create_history_frame()
+        
+        self.show_chat()
+        self.preload_chat_history()
+
+    def create_nav_bar(self):
+        nav_frame = tk.Frame(self.root, bg="#111111")
+        nav_frame.pack(side=tk.TOP, fill=tk.X)
+        
+        self.btn_chat = tk.Button(
+            nav_frame, text="[ CHAT ]", bg="#111111", fg="#00FF66", 
+            activebackground="#222222", activeforeground="#00FF66",
+            bd=0, font=("Menlo", 11, "bold"), padx=15, pady=8, command=self.show_chat
+        )
+        self.btn_chat.pack(side=tk.LEFT)
+        
+        self.btn_history = tk.Button(
+            nav_frame, text="[ MEMORY & SUMMARY ]", bg="#111111", fg="#888888", 
+            activebackground="#222222", activeforeground="#00FF66",
+            bd=0, font=("Menlo", 11, "bold"), padx=15, pady=8, command=self.show_history
+        )
+        self.btn_history.pack(side=tk.LEFT)
+
+        self.btn_vision = tk.Button(
+            nav_frame, text="[ SCREEN: OFF ]", bg="#111111", fg="#FF4444",
+            activebackground="#222222", activeforeground="#00FF66",
+            bd=0, font=("Menlo", 11, "bold"), padx=15, pady=8, command=self.toggle_vision
+        )
+        self.btn_vision.pack(side=tk.RIGHT)
+
+    def toggle_vision(self):
+        self.vision_enabled = not self.vision_enabled
+        if self.vision_enabled:
+            self.btn_vision.config(text="[ SCREEN: ON ]", fg="#00FF66")
+            self.append_system_notice("\n[+] OCR Vision mode ENGAGED. Screen text will be fed to Vatlas when requested.")
+        else:
+            self.btn_vision.config(text="[ SCREEN: OFF ]", fg="#FF4444")
+            self.append_system_notice("\n[+] OCR Vision mode DISENGAGED.")
+
+    def append_system_notice(self, msg):
+        self.text_box.configure(state=tk.NORMAL)
+        self.text_box.insert(tk.END, msg + "\n\n")
+        self.text_box.configure(state=tk.DISABLED)
+        self.text_box.see(tk.END)
+
+    def create_chat_frame(self):
+        self.chat_frame = tk.Frame(self.root, bg="#000000")
+        
+        self.text_box = tk.Text(
+            self.chat_frame, bg="#000000", fg="#00FF66", 
+            insertbackground="#00FF66", font=("Menlo", 11),
+            bd=0, highlightthickness=0, wrap=tk.WORD
+        )
+        self.text_box.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=20, pady=20)
+        
+        ascii_logo = """
+ ██╗   data://vatlas.core
+ ██║   ██╗  ██╗ ██████╗  ██████╗ ██╗   ██╗███████╗
+ ██║   ██║  ██║██╔═══██╗██╔═══██╗██║   ██║██╔════╝
+ ██║   ██║  ██║██║   ██║██║   ██║██║   ██║███████╗
+ ╚═╝   ╚█████╔╝╚██████╔╝╚██████╔╝╚██████╔╝███████║
+       ╚════╝  ╚═════╝  ╚═════╝  ╚═════╝ ╚══════╝
+--------------------------------------------------
+[+] Active Core: Josiefied Qwen2.5-Coder-7B Abliterated
+[+] Screen OCR Mode: Toggle [ SCREEN: ON ] for instant text reading
+[+] Command: Type 'clear' to wipe all memory
+--------------------------------------------------
+"""
+        self.text_box.insert(tk.END, ascii_logo + "\n")
+        self.text_box.configure(state=tk.DISABLED)
+        
+        input_container = tk.Frame(self.chat_frame, bg="#000000")
+        input_container.pack(side=tk.BOTTOM, fill=tk.X, padx=20, pady=15)
+        
+        prompt_label = tk.Label(input_container, text=">_ ", bg="#000000", fg="#00FF66", font=("Menlo", 12, "bold"))
+        prompt_label.pack(side=tk.LEFT)
+        
+        self.user_input = tk.Entry(
+            input_container, bg="#111111", fg="#FFFFFF", 
+            insertbackground="#FFFFFF", font=("Menlo", 12),
+            bd=0, highlightthickness=1, highlightbackground="#333333"
+        )
+        self.user_input.pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=4)
+        self.user_input.bind("<Return>", self.handle_submit)
+        self.user_input.focus()
+
+    def create_history_frame(self):
+        self.history_frame = tk.Frame(self.root, bg="#000000")
+        
+        self.history_text = tk.Text(
+            self.history_frame, bg="#000000", fg="#00FF66", 
+            font=("Menlo", 11), bd=0, highlightthickness=0, wrap=tk.WORD
+        )
+        self.history_text.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=20, pady=20)
+        self.history_text.configure(state=tk.DISABLED)
+
+    def show_chat(self):
+        self.history_frame.pack_forget()
+        self.chat_frame.pack(fill=tk.BOTH, expand=True)
+        self.btn_chat.config(fg="#00FF66")
+        self.btn_history.config(fg="#888888")
+
+    def show_history(self):
+        self.chat_frame.pack_forget()
+        self.history_frame.pack(fill=tk.BOTH, expand=True)
+        self.btn_chat.config(fg="#888888")
+        self.btn_history.config(fg="#00FF66")
+        
+        self.history_text.configure(state=tk.NORMAL)
+        self.history_text.delete("1.0", tk.END)
+        
+        self.history_text.insert(tk.END, "=== LONG-TERM MEMORY SUMMARY (vatlas_summary.json) ===\n")
+        current_summary = load_summary()
+        if current_summary:
+            self.history_text.insert(tk.END, f"{current_summary}\n\n")
+        else:
+            self.history_text.insert(tk.END, "[No summary generated yet.]\n\n")
+            
+        self.history_text.insert(tk.END, "=" * 55 + "\n\n")
+        self.history_text.insert(tk.END, "=== RECENT ROLLING LOGS (vatlas_memory.json) ===\n\n")
+        current_memory = load_memory()
+        if not current_memory:
+            self.history_text.insert(tk.END, "No recent messages stored.")
+        else:
+            for idx, entry in enumerate(current_memory, 1):
+                if isinstance(entry, dict):
+                    self.history_text.insert(tk.END, f"--- ENTRY {idx} ---\nUSER: {entry.get('user', '')}\nVATLAS: {entry.get('vatlas', '')}\n\n")
+                
+        self.history_text.configure(state=tk.DISABLED)
+
+    def preload_chat_history(self):
+        if not self.history and not self.long_term_summary:
+            return
+        
+        self.text_box.configure(state=tk.NORMAL)
+        if self.long_term_summary:
+            self.text_box.insert(tk.END, "[+] Long-term memory summary loaded into core.\n")
+        if self.history:
+            self.text_box.insert(tk.END, "[+] Restoring recent session context...\n\n")
+            for entry in self.history:
+                if isinstance(entry, dict):
+                    self.text_box.insert(tk.END, f"> {entry.get('user', '')}\n\nVATLAS: {entry.get('vatlas', '')}\n\n" + "-"*50 + "\n\n")
+                
+        self.text_box.configure(state=tk.DISABLED)
+        self.text_box.see(tk.END)
+
+    def handle_submit(self, event=None):
+        prompt = self.user_input.get().strip()
+        if not prompt:
+            return
+            
+        self.user_input.delete(0, tk.END)
+        
+        if prompt.lower() == "clear":
+            clear_all_memory()
+            self.history = []
+            self.long_term_summary = ""
+            self.text_box.configure(state=tk.NORMAL)
+            self.text_box.insert(tk.END, "\n[!] All memory wiped. Vatlas core re-initialized.\n\n" + "-"*50 + "\n\n")
+            self.text_box.configure(state=tk.DISABLED)
+            self.text_box.see(tk.END)
+            self.user_input.focus_set()
+            return
+
+        self.user_input.configure(state=tk.DISABLED)
+        
+        screen_tag = " [SCREEN ATTACHED]" if self.vision_enabled else ""
+        self.text_box.configure(state=tk.NORMAL)
+        self.text_box.insert(tk.END, f"> {prompt}{screen_tag}\n\nVATLAS: ")
+        self.text_box.configure(state=tk.DISABLED)
+        self.text_box.see(tk.END)
+        
+        threading.Thread(target=self.run_ai_generation, args=(prompt, self.vision_enabled), daemon=True).start()
+
+    def build_system_prompt(self):
+        if self.long_term_summary:
+            return (
+                f"{BASE_SYSTEM_PROMPT}\n\n"
+                f"LONG-TERM MEMORY SUMMARY:\n"
+                f"{self.long_term_summary}"
+            )
+        return BASE_SYSTEM_PROMPT
+
+    def run_ai_generation(self, prompt, use_vision):
+        full_response = ""
+        actual_prompt = prompt
+
+        # If vision is toggled on, extract screen text via macOS OCR and append as context
+        if use_vision:
+            screen_text = extract_text_from_screen()
+            if screen_text:
+                actual_prompt = (
+                    f"[SCREEN TEXT CAPTURED FROM USER'S EDITOR/GODOT]:\n"
+                    f"```text\n{screen_text}\n```\n\n"
+                    f"USER REQUEST: {prompt}"
+                )
+
+        messages = [{"role": "system", "content": self.build_system_prompt()}]
+        for entry in self.history:
+            if isinstance(entry, dict):
+                messages.append({"role": "user", "content": entry.get("user", "")})
+                messages.append({"role": "assistant", "content": entry.get("vatlas", "")})
+        messages.append({"role": "user", "content": actual_prompt})
+
+        formatted_prompt = tokenizer.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True
+        )
+        
+        for chunk in stream_llm(model, tokenizer, formatted_prompt, max_tokens=1024):
+            token = chunk.text
+            full_response += token
+            self.root.after(0, lambda t=token: self.append_token_to_ui(t))
+
+        self.root.after(0, lambda: self.finalize_response(prompt, full_response))
+
+    def append_token_to_ui(self, token):
+        self.text_box.configure(state=tk.NORMAL)
+        self.text_box.insert(tk.END, token)
+        self.text_box.configure(state=tk.DISABLED)
+        self.text_box.see(tk.END)
+
+    def summarize_overflow_in_background(self, overflow_messages):
+        conversation_text = ""
+        for msg in overflow_messages:
+            conversation_text += f"User: {msg.get('user', '')}\nVatlas: {msg.get('vatlas', '')}\n\n"
+
+        summary_prompt = (
+            "Summarize the key facts, user preferences, names, and projects from these messages concisely and in detail in third-person bullet points.\n\n"
+            f"EXISTING SUMMARY:\n{self.long_term_summary if self.long_term_summary else 'None'}\n\n"
+            f"NEW MESSAGES:\n{conversation_text}\n\n"
+            "UPDATED SUMMARY:"
+        )
+
+        messages = [{"role": "user", "content": summary_prompt}]
+        formatted = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        new_summary = generate_llm(model, tokenizer, formatted, max_tokens=300, verbose=False).strip()
+        
+        self.long_term_summary = new_summary
+        save_summary(new_summary)
+
+    def finalize_response(self, user_prompt, ai_response):
+        self.text_box.configure(state=tk.NORMAL)
+        self.text_box.insert(tk.END, "\n\n" + "-"*50 + "\n\n")
+        self.text_box.configure(state=tk.DISABLED)
+        
+        self.history.append({"user": user_prompt, "vatlas": ai_response})
+        
+        if len(self.history) > MAX_HISTORY_MESSAGES:
+            overflow = self.history[:-MAX_HISTORY_MESSAGES]
+            self.history = self.history[-MAX_HISTORY_MESSAGES:]
+            save_memory(self.history)
+            threading.Thread(target=self.summarize_overflow_in_background, args=(overflow,), daemon=True).start()
+        else:
+            save_memory(self.history)
+        
+        self.user_input.delete(0, tk.END)
+        self.user_input.configure(state=tk.NORMAL)
+        self.user_input.focus_set()
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = VatlasApp(root)
+    root.mainloop()
